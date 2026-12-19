@@ -619,11 +619,12 @@ async fn handle_args(matches: &clap::ArgMatches) -> Result<()> {
             Some(("dump-measurements", args)) => {
                 //let watch = args.get_one::<bool>("watch").unwrap_or(&false);
 
+                let anchor = device.clock_anchor().await?;
                 let raw_meas = device.saved_measurements().await?;
 
                 let meas: Vec<Measurement> = raw_meas
                     .into_iter()
-                    .flat_map(Measurement::try_from)
+                    .flat_map(|raw| Measurement::try_from((raw, &anchor)))
                     .collect();
 
                 let format = args
@@ -662,8 +663,9 @@ async fn handle_args(matches: &clap::ArgMatches) -> Result<()> {
             }
 
             Some(("dump-recordings", args)) => {
+                let anchor = device.clock_anchor().await?;
                 let raw_meas = device.saved_recordings().await?;
-                let meas = RecordingSession::try_from(raw_meas)?;
+                let meas = RecordingSession::try_from((raw_meas, &anchor))?;
 
                 let format = args
                     .get_one::<OutputFormat>("format")

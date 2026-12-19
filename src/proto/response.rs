@@ -1,6 +1,6 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use bytes::Bytes;
-use chrono::{NaiveTime, Timelike};
+use chrono::{DateTime, Local, NaiveTime, Timelike};
 use std::{
     io::{self, Cursor},
     str,
@@ -403,6 +403,40 @@ pub fn clock_duration(begin: u32, end: u32) -> chrono::Duration {
     chrono::Duration::milliseconds((i64::from(end) - i64::from(begin)) * 100)
 }
 
+/// A device clock value and the host time it was read at, used to give
+/// device clock values a full date and time.
+///
+/// The device clock has no date, but its counter keeps running across
+/// days. A value recorded earlier therefore lies `clock_duration(value,
+/// anchor.clock)` before `anchor.host`.
+///
+/// This holds only if the device clock was not set in between. If it was
+/// set back, [`ClockAnchor::datetime`] returns `None` for older values. If it
+/// was set forward, older values come out too early, which cannot be detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockAnchor {
+    /// Device clock value
+    pub clock: u32,
+    /// Host time when the device read `clock`
+    pub host: DateTime<Local>,
+}
+
+impl ClockAnchor {
+    pub fn new(clock: u32, host: DateTime<Local>) -> Self {
+        Self { clock, host }
+    }
+
+    /// Host date and time of a device clock value, or `None` if the value is
+    /// later than the anchor (the clock was set back since).
+    pub fn datetime(&self, clock: u32) -> Option<DateTime<Local>> {
+        if clock > self.clock {
+            return None;
+        }
+        self.host
+            .checked_sub_signed(clock_duration(clock, self.clock))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +462,20 @@ mod tests {
             let t = u32::MAX % CLOCK_TICKS_PER_DAY;
             tod(t / 36000, t / 600 % 60, t / 10 % 60, t % 10)
         });
+    }
+
+    #[test]
+    fn clock_anchor_dates_older_values() {
+        let host = Local::now();
+        // Anchor read three days after the clock was set.
+        let anchor = ClockAnchor::new(3 * CLOCK_TICKS_PER_DAY + 472227, host);
+        assert_eq!(anchor.datetime(anchor.clock), Some(host));
+        assert_eq!(
+            anchor.datetime(469886),
+            Some(host - chrono::Duration::days(3) - chrono::Duration::milliseconds(234100))
+        );
+        // Clock was set back after this value was recorded.
+        assert_eq!(anchor.datetime(anchor.clock + 1), None);
     }
 
     #[test]

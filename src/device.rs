@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, NaiveTime};
+use chrono::{DateTime, Local, NaiveTime, SubsecRound};
 use futures::{SinkExt, StreamExt};
 use std::{
     pin::Pin,
@@ -15,7 +15,7 @@ use super::proto::{
 };
 use super::rawmea::RawMeasurement;
 use crate::proto::command::{AcHertz, ClearMemory, DbMode, DigitCount, TempUnit};
-use crate::proto::response::DeviceSettings;
+use crate::proto::response::{ClockAnchor, DeviceSettings};
 use crate::proto::Result;
 use crate::rawmea::RawRecordingSession;
 
@@ -158,6 +158,21 @@ impl Device {
     pub async fn clock(&mut self) -> Result<NaiveTime> {
         let settings = self.query_settings().await?;
         Ok(settings.clock())
+    }
+
+    /// Read the device clock together with the host time, to give saved
+    /// measurements and recordings a full date and time (see [`ClockAnchor`]).
+    pub async fn clock_anchor(&mut self) -> Result<ClockAnchor> {
+        let settings = self.query_settings().await?;
+        let received = Local::now();
+        // The device reads its clock when it starts sending the QS answer.
+        let age = chrono::Duration::from_std(self.wire_time(QS_RESPONSE_LEN))
+            .unwrap_or_else(|_| chrono::Duration::zero());
+        // The anchor is good to about 1/10 s, more digits would only be noise.
+        Ok(ClockAnchor::new(
+            settings.clock,
+            (received - age).round_subsecs(3),
+        ))
     }
 
     /// Set device clock (only the time of day is used, with 1/10 s resolution)

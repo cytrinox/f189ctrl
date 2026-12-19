@@ -1,4 +1,4 @@
-use chrono::{Duration, NaiveTime};
+use chrono::{DateTime, Duration, Local, NaiveTime};
 use num_enum::TryFromPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -8,7 +8,7 @@ use std::fmt::{self, Display};
 use crate::{
     proto::{
         conv::unit_prefix,
-        response::{clock_duration, clock_to_naive_time},
+        response::{clock_duration, clock_to_naive_time, ClockAnchor},
     },
     rawmea::{RawInfo, RawMeasurement, RawRecording, RawRecordingSession},
 };
@@ -490,6 +490,8 @@ pub struct Measurement {
     pub clock_pri: NaiveTime,
     /// Clock
     pub clock_sec: NaiveTime,
+    /// Date and time of `clock_pri` on the host clock, when converted with a [`ClockAnchor`]
+    pub timestamp: Option<DateTime<Local>>,
     /// Selected range
     pub selected_range: RangeSelection,
     /// Optional attributes
@@ -514,6 +516,7 @@ pub struct FlattenMeasurement {
     pub secondary_function: Function,
     pub modes: String,
     pub clock: NaiveTime,
+    pub timestamp: Option<DateTime<Local>>,
     pub selected_range: RangeSelection,
     pub attribute: Option<Attribute>,
 }
@@ -537,6 +540,7 @@ impl From<Measurement> for FlattenMeasurement {
             teriary_state: value.ter_reading.state,
             modes: value.modes.to_string(),
             clock: value.clock_pri,
+            timestamp: value.timestamp,
             selected_range: value.selected_range,
             attribute: value.attribute,
         }
@@ -652,6 +656,7 @@ impl TryFrom<RawMeasurement> for Measurement {
         Ok(Self {
             clock_pri,
             clock_sec,
+            timestamp: None,
             pri_reading,
             sec_reading,
             pri_reading2: pri2_reading,
@@ -663,6 +668,19 @@ impl TryFrom<RawMeasurement> for Measurement {
             modes,
             selected_range,
             attribute,
+        })
+    }
+}
+
+impl TryFrom<(RawMeasurement, &ClockAnchor)> for Measurement {
+    type Error = std::io::Error;
+
+    /// Convert and add the date and time from `anchor`.
+    fn try_from((value, anchor): (RawMeasurement, &ClockAnchor)) -> std::io::Result<Self> {
+        let timestamp = anchor.datetime(value.clock);
+        Ok(Self {
+            timestamp,
+            ..Self::try_from(value)?
         })
     }
 }
@@ -757,6 +775,10 @@ impl Display for RecordingState {
 pub struct Recording {
     pub clock_begin: NaiveTime,
     pub clock_end: NaiveTime,
+    /// Date and time of `clock_begin` on the host clock, when converted with a [`ClockAnchor`]
+    pub timestamp_begin: Option<DateTime<Local>>,
+    /// Date and time of `clock_end` on the host clock, when converted with a [`ClockAnchor`]
+    pub timestamp_end: Option<DateTime<Local>>,
     #[serde_as(as = "serde_with::DurationSecondsWithFrac<f64>")]
     pub duration: Duration,
     pub reading_min: Reading,
@@ -786,6 +808,8 @@ pub struct FlattenRecording {
     pub max_state: State,
     pub clock_begin: NaiveTime,
     pub clock_end: NaiveTime,
+    pub timestamp_begin: Option<DateTime<Local>>,
+    pub timestamp_end: Option<DateTime<Local>>,
     #[serde_as(as = "serde_with::DurationSecondsWithFrac<f64>")]
     pub duration: Duration,
     pub samples: u32,
@@ -814,6 +838,8 @@ impl From<Recording> for FlattenRecording {
             max_state: value.reading_max.state,
             clock_begin: value.clock_begin,
             clock_end: value.clock_end,
+            timestamp_begin: value.timestamp_begin,
+            timestamp_end: value.timestamp_end,
             duration: value.duration,
             samples: value.samples,
             trigger: if value.states.0.contains(&RecordingState::Interval) {
@@ -840,6 +866,16 @@ impl TryFrom<(RawRecording, &RawInfo)> for Recording {
     type Error = std::io::Error;
 
     fn try_from((value, info): (RawRecording, &RawInfo)) -> Result<Self, Self::Error> {
+        Self::from_raw(value, info, None)
+    }
+}
+
+impl Recording {
+    fn from_raw(
+        value: RawRecording,
+        info: &RawInfo,
+        anchor: Option<&ClockAnchor>,
+    ) -> std::io::Result<Self> {
         let (pri_function, pri_unit, _sec_function, _sec_unit, _ter_unit) = info.get_functions();
         //eprintln!("{:?}", value);
         let clock_begin = clock_to_naive_time(value.clock_begin);
@@ -855,6 +891,8 @@ impl TryFrom<(RawRecording, &RawInfo)> for Recording {
         Ok(Self {
             clock_begin,
             clock_end,
+            timestamp_begin: anchor.and_then(|a| a.datetime(value.clock_begin)),
+            timestamp_end: anchor.and_then(|a| a.datetime(value.clock_end)),
             duration,
             reading_min,
             reading_max,
@@ -870,9 +908,13 @@ impl TryFrom<(RawRecording, &RawInfo)> for Recording {
 
 impl Display for Recording {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let begin = match self.timestamp_begin {
+            Some(ts) => ts.format("%Y-%m-%d %H:%M:%S").to_string(),
+            None => self.clock_begin.format("%H:%M:%S").to_string(),
+        };
         f.write_fmt(format_args!(
             "{} duration: {:>5} ms avg: {:#}   min: {:#}   max: {:#}   state: [{}]",
-            self.clock_begin.format("%H:%M:%S"),
+            begin,
             self.duration.num_milliseconds(),
             self.reading_avg,
             self.reading_min,
@@ -896,6 +938,21 @@ impl TryFrom<RawRecordingSession> for RecordingSession {
     type Error = std::io::Error;
 
     fn try_from(value: RawRecordingSession) -> Result<Self, Self::Error> {
+        Self::from_raw(value, None)
+    }
+}
+
+impl TryFrom<(RawRecordingSession, &ClockAnchor)> for RecordingSession {
+    type Error = std::io::Error;
+
+    /// Convert and add dates and times from `anchor`.
+    fn try_from((value, anchor): (RawRecordingSession, &ClockAnchor)) -> Result<Self, Self::Error> {
+        Self::from_raw(value, Some(anchor))
+    }
+}
+
+impl RecordingSession {
+    fn from_raw(value: RawRecordingSession, anchor: Option<&ClockAnchor>) -> std::io::Result<Self> {
         let (pri_function, pri_unit, _sec_function, _sec_unit, _ter_unit) =
             value.info.get_functions();
         let init_reading = Reading::new(
@@ -904,10 +961,10 @@ impl TryFrom<RawRecordingSession> for RecordingSession {
             value.init_prefix,
             pri_unit,
         )?;
-        let recordings: Result<Vec<Recording>, Self::Error> = value
+        let recordings: std::io::Result<Vec<Recording>> = value
             .recordings
             .into_iter()
-            .map(|rec| Recording::try_from((rec, &value.info)))
+            .map(|rec| Recording::from_raw(rec, &value.info, anchor))
             .collect();
         let selected_range = value.info.range()?;
         let modes = value.info.modes()?;
@@ -958,7 +1015,14 @@ impl fmt::Display for Measurement {
         match self.pri_reading.state {
             State::Normal => {
                 if f.alternate() {
-                    f.write_fmt(format_args!("{} ", self.clock_pri.format("%H:%M:%S")))?;
+                    match self.timestamp {
+                        Some(ts) => {
+                            f.write_fmt(format_args!("{} ", ts.format("%Y-%m-%d %H:%M:%S")))?
+                        }
+                        None => {
+                            f.write_fmt(format_args!("{} ", self.clock_pri.format("%H:%M:%S")))?
+                        }
+                    }
                     let bolt = if self.bolt { " 🗲 " } else { "   " };
                     f.write_str(bolt)?;
                 }
@@ -992,5 +1056,71 @@ impl fmt::Display for Measurement {
             State::Unknown => f.write_str("UNKNOWN_ERR"),
             //State::OpenTC => f.write_str("OPEN-TC"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        hex.split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).expect("hex byte"))
+            .collect()
+    }
+
+    /// Device clock was 472227 (13:07:02.7) when the data below was read.
+    fn anchor() -> ClockAnchor {
+        ClockAnchor::new(472227, Local::now())
+    }
+
+    #[test]
+    fn saved_measurement_gets_timestamp() {
+        // Saved measurement from a Fluke 189 (QD 4), recorded at 13:03:08.6.
+        let raw = bytes(
+            "7e 2b 07 00 2c 01 00 00 04 00 01 00 00 70 00 00 13 00 00 70 7e 2b 07 00 \
+             2c 01 00 00 04 00 04 a0 58 02 01 00 80 80 21 01 01 37",
+        );
+        let raw = RawMeasurement::try_from(&raw[..]).expect("valid measurement");
+        let anchor = anchor();
+        let ts = anchor.host - Duration::milliseconds(234100);
+
+        let mea = Measurement::try_from((raw.clone(), &anchor)).expect("valid measurement");
+        assert_eq!(mea.clock_pri, clock_to_naive_time(469886));
+        assert_eq!(mea.timestamp, Some(ts));
+        let text = format!("{:#}", mea);
+        assert!(
+            text.starts_with(&ts.format("%Y-%m-%d %H:%M:%S ").to_string()),
+            "{text}"
+        );
+
+        let mea = Measurement::try_from(raw).expect("valid measurement");
+        assert_eq!(mea.timestamp, None);
+        assert!(format!("{:#}", mea).starts_with("13:03:08 "));
+    }
+
+    #[test]
+    fn recording_gets_timestamps() {
+        // Recording session from a Fluke 189 (QD 2), 13:02:49.9 - 13:03:31.2.
+        let raw = bytes(
+            "01 00 1e 01 00 00 04 00 04 a0 58 02 01 00 80 80 21 01 c3 2a 07 00 04 00 \
+             a8 00 00 00 3e 01 00 00 49 66 06 00 00 00 00 00 bc 05 00 00 85 01 60 2c 07 00",
+        );
+        let raw = RawRecordingSession::try_from(&raw[..]).expect("valid session");
+        let anchor = anchor();
+
+        let session = RecordingSession::try_from((raw, &anchor)).expect("valid session");
+        let rec = &session.recordings[0];
+        assert_eq!(
+            rec.timestamp_begin,
+            Some(anchor.host - Duration::milliseconds(252800))
+        );
+        assert_eq!(
+            rec.timestamp_end,
+            Some(anchor.host - Duration::milliseconds(211500))
+        );
+        assert_eq!(rec.duration, Duration::milliseconds(41300));
+        let flat = FlattenRecording::from(rec.clone());
+        assert_eq!(flat.timestamp_begin, rec.timestamp_begin);
     }
 }
