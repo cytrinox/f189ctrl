@@ -124,8 +124,8 @@ async fn main() -> tokio_serial::Result<()> {
                     ),
             )
             .subcommand(
-                clap::Command::new("powergrid-freq")
-                    .about("Powergrid AC frequency")
+                clap::Command::new("mains-freq")
+                    .about("Mains AC frequency")
                     .arg(arg!([freq] "Set AC frequency").value_parser(value_parser!(AcHertz))),
             )
             .subcommand(
@@ -669,16 +669,19 @@ async fn handle_args(matches: &clap::ArgMatches) -> Result<()> {
                     .get_one::<OutputFormat>("format")
                     .unwrap_or(&OutputFormat::Text);
 
+                let abs_file;
                 let mut output = if let Some(fpath) = args.get_one::<PathBuf>("output") {
+                    abs_file = std::path::absolute(fpath).expect("Unable to get absolute path");
                     BufWriter::new(Box::from(File::create(fpath)?) as Box<dyn Write>)
                 } else {
+                    abs_file = PathBuf::from("stdout");
                     BufWriter::new(Box::from(std::io::stdout().lock()) as Box<dyn Write>)
                 };
 
                 match format {
                     OutputFormat::Text => {
                         output.write_fmt(format_args!(
-                            "Measurement primary: [{}], modes: [{}], range: [{}]",
+                            "Measurement primary: [{}], modes: [{}], range: [{}]\n",
                             meas.pri_function, meas.modes, meas.selected_range
                         ))?;
 
@@ -701,6 +704,7 @@ async fn handle_args(matches: &clap::ArgMatches) -> Result<()> {
                                 .expect("Writing CSV failed");
                         }
                         wtr.flush()?;
+                        eprintln!("CSV written to: '{}'", abs_file.display());
                     }
                 }
             }

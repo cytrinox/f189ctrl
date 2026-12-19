@@ -687,7 +687,7 @@ impl From<u8> for RecordingStates {
             s.0.push(RecordingState::U4);
         }
         if value & 0b0010_0000 > 0 {
-            s.0.push(RecordingState::U5);
+            s.0.push(RecordingState::RangeChange);
         }
         if value & 0b0100_0000 > 0 {
             s.0.push(RecordingState::NoData);
@@ -713,15 +713,23 @@ impl Display for RecordingStates {
 }
 
 /// Recording state
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RecordingState {
+    /// Recording was triggered by interval.
     Interval,
+    /// Unknown
     U1,
+    /// Triggered by event, stable signal
     Stable,
+    /// Triggered by event, unstable signal
     Unstable,
+    /// Unknown
     U4,
-    U5,
+    /// Range changed
+    RangeChange,
+    /// No data
     NoData,
+    /// Stopped recording
     Stopped,
 }
 
@@ -733,7 +741,7 @@ impl Display for RecordingState {
             RecordingState::Interval => f.write_str("INTERVAL"),
             RecordingState::U1 => f.write_str("U1"),
             RecordingState::U4 => f.write_str("U4"),
-            RecordingState::U5 => f.write_str("U5"),
+            RecordingState::RangeChange => f.write_str("RANGE_CHANGE"),
             RecordingState::NoData => f.write_str("NO_DATA"),
             RecordingState::Stopped => f.write_str("STOPPED"),
         }
@@ -746,7 +754,7 @@ impl Display for RecordingState {
 pub struct Recording {
     pub clock_begin: NaiveTime,
     pub clock_end: NaiveTime,
-    #[serde_as(as = "serde_with::DurationSeconds<i64>")]
+    #[serde_as(as = "serde_with::DurationSecondsWithFrac<f64>")]
     pub duration: Duration,
     pub reading_min: Reading,
     pub reading_max: Reading,
@@ -775,9 +783,11 @@ pub struct FlattenRecording {
     pub max_state: State,
     pub clock_begin: NaiveTime,
     pub clock_end: NaiveTime,
-    #[serde_as(as = "serde_with::DurationSeconds<i64>")]
+    #[serde_as(as = "serde_with::DurationSecondsWithFrac<f64>")]
     pub duration: Duration,
     pub samples: u32,
+    pub trigger: String,
+    pub stable: Option<String>,
     pub states: String,
     pub function: Function,
     pub modes: String,
@@ -803,6 +813,18 @@ impl From<Recording> for FlattenRecording {
             clock_end: value.clock_end,
             duration: value.duration,
             samples: value.samples,
+            trigger: if value.states.0.contains(&RecordingState::Interval) {
+                String::from("INTERVAL")
+            } else {
+                String::from("EVENT")
+            },
+            stable: if value.states.0.contains(&RecordingState::Stable) {
+                Some(RecordingState::Stable.to_string())
+            } else if value.states.0.contains(&RecordingState::Unstable) {
+                Some(RecordingState::Unstable.to_string())
+            } else {
+                None
+            },
             states: value.states.to_string(),
             modes: value.modes.to_string(),
             function: value.function,
