@@ -9,10 +9,10 @@
 //!
 //! - Basic setup and connection
 //!
-//!   ```
-//!   use f289ctrl::{Device, DEFAULT_BAUDRATE};
+//!   ```no_run
+//!   use f189ctrl::{Device, DEFAULT_BAUDRATE};
 //!   #[tokio::main]
-//!   async fn main() -> f289ctrl::Result<()> {
+//!   async fn main() -> f189ctrl::Result<()> {
 //!       let path = "/dev/ttyUSB0".to_string();
 //!       let mut device = Device::new(&path, DEFAULT_BAUDRATE)?;
 //!       eprintln!("Connected to: {}\n", device.ident().await?.model);
