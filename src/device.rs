@@ -1,6 +1,9 @@
 use chrono::{DateTime, Local, NaiveTime};
 use futures::{SinkExt, StreamExt};
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    time::{Duration, Instant},
+};
 use tokio_serial::SerialPortBuilderExt;
 use tokio_util::codec::Decoder;
 
@@ -31,6 +34,17 @@ pub struct Device {
             >,
         >,
     >,
+    baudrate: u32,
+}
+
+/// Bytes in a `PS` command line: "PS " + 29 byte settings + CR.
+const PS_FRAME_LEN: u32 = 3 + 29 + 1;
+/// Bytes in a `QS` answer: "0" CR "QS," + 29 byte settings.
+const QS_RESPONSE_LEN: u32 = 2 + 3 + 29;
+
+/// Round a duration to device clock ticks (1/10 s).
+fn duration_to_ticks(d: Duration) -> u32 {
+    u32::try_from((d.as_millis() + 50) / 100).unwrap_or(u32::MAX)
 }
 
 impl Device {
@@ -45,6 +59,7 @@ impl Device {
 
         Ok(Self {
             stream: Box::pin(stream),
+            baudrate,
         })
     }
 
@@ -56,6 +71,7 @@ impl Device {
 
         Self {
             stream: Box::pin(stream),
+            baudrate: crate::DEFAULT_BAUDRATE,
         }
     }
 
@@ -78,12 +94,45 @@ impl Device {
 
     /// Set backlight timeout
     pub async fn set_backlight_off(&mut self, value: Duration) -> Result<()> {
+        self.update_settings(|s| s.set_backlight_off(value.as_secs() as u16))
+            .await
+    }
+
+    /// Time to transfer `bytes` bytes over the serial line (8N1: 10 bits per byte).
+    fn wire_time(&self, bytes: u32) -> Duration {
+        Duration::from_secs_f64(f64::from(bytes * 10) / f64::from(self.baudrate))
+    }
+
+    /// Read the settings, change them with `f` and write them back.
+    ///
+    /// The clock is part of the settings and keeps running while they travel
+    /// to the host and back: writing back the value read would set the clock
+    /// back by about 0.1 s per call.
+    async fn update_settings(&mut self, f: impl FnOnce(&mut DeviceSettings)) -> Result<()> {
         let mut settings = self.query_settings().await?;
-        settings.set_backlight_off(value.as_secs() as u16);
+        let received = Instant::now();
+        f(&mut settings);
+        // The device reads its clock when it starts sending the QS answer.
+        let age = received.elapsed() + self.wire_time(QS_RESPONSE_LEN);
+        self.write_settings_aged(settings, age).await
+    }
+
+    /// Write `settings` whose clock value is `age` old, moving the clock
+    /// forward by that age plus the time to send the `PS` command.
+    async fn write_settings_aged(
+        &mut self,
+        mut settings: DeviceSettings,
+        age: Duration,
+    ) -> Result<()> {
+        let ticks = duration_to_ticks(age + self.wire_time(PS_FRAME_LEN));
+        settings.clock = settings.clock.wrapping_add(ticks);
         self.set_settings(settings).await
     }
 
     /// Set device settings
+    ///
+    /// The clock is written as given, so it falls behind by the time since
+    /// `settings` was queried. The `set_*` methods account for that.
     pub async fn set_settings(&mut self, settings: DeviceSettings) -> Result<()> {
         self.stream.send(Command::SetSettings(settings)).await?;
         match self.stream.next().await {
@@ -102,9 +151,7 @@ impl Device {
 
     /// Set beeper on/off
     pub async fn set_beeper(&mut self, state: bool) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_beeper(state);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_beeper(state)).await
     }
 
     /// Query device clock
@@ -115,13 +162,11 @@ impl Device {
 
     /// Set device clock (only the time of day is used, with 1/10 s resolution)
     pub async fn set_clock(&mut self, clock: DateTime<Local>) -> Result<()> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut settings = self.query_settings().await?;
-        // Account for the time spent reading the current settings.
-        let elapsed = chrono::Duration::from_std(started.elapsed())
-            .unwrap_or_else(|_| chrono::Duration::zero());
-        settings.set_clock((clock + elapsed).naive_local().time());
-        self.set_settings(settings).await
+        settings.set_clock(clock.naive_local().time());
+        // `clock` was the wanted time when this call started.
+        self.write_settings_aged(settings, started.elapsed()).await
     }
 
     /// Clear device memory
@@ -157,9 +202,8 @@ impl Device {
 
     /// Set temperature offset, unit depends on device setting.
     pub async fn set_temp_offset(&mut self, offset: f32) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_temp_offset((offset * 10.0) as i16);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_temp_offset((offset * 10.0) as i16))
+            .await
     }
 
     /// Query temperature unit (C°/F°)
@@ -170,9 +214,7 @@ impl Device {
 
     /// Set temperature unit (C°/F°)
     pub async fn set_temp_unit(&mut self, unit: TempUnit) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_temp_unit(unit);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_temp_unit(unit)).await
     }
 
     /// Query digit count (4/5 digits)
@@ -183,9 +225,7 @@ impl Device {
 
     /// Set digit count (4/5 digits)
     pub async fn set_digit_count(&mut self, dc: DigitCount) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_digit_count(dc);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_digit_count(dc)).await
     }
 
     /// Query dBm reference (Ohm)
@@ -196,12 +236,10 @@ impl Device {
 
     /// Set dBm reference (Ohm)
     pub async fn set_dbm_ref(&mut self, value: u16) -> Result<()> {
-        let mut settings = self.query_settings().await?;
         if !(1..=1999).contains(&value) {
             panic!("Invalid db value");
         }
-        settings.set_d_bm_ref(value);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_d_bm_ref(value)).await
     }
 
     /// Query AC frequency (50/60 Hz)
@@ -212,9 +250,7 @@ impl Device {
 
     /// Set AC frequency (50/60 Hz)
     pub async fn set_ac_freq(&mut self, hertz: AcHertz) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_ac_hertz(hertz);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_ac_hertz(hertz)).await
     }
 
     /// Query dB mode (dBm/dBV)
@@ -225,9 +261,7 @@ impl Device {
 
     /// Set dB mode (dBm/dBV)
     pub async fn set_db_mode(&mut self, value: DbMode) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_db_mode(value);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_db_mode(value)).await
     }
 
     /// Query auto power-off timeout (hh:mm)
@@ -238,9 +272,8 @@ impl Device {
 
     /// Set auto power-off timeout (hh:mm)
     pub async fn set_auto_poweroff(&mut self, value: Duration) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_autopower_off(value.as_secs() as u16 / 60);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_autopower_off(value.as_secs() as u16 / 60))
+            .await
     }
 
     /// Query recording interval (mm:ss)
@@ -251,9 +284,8 @@ impl Device {
 
     /// Set recording interval (mm:ss)
     pub async fn set_recording_interval(&mut self, interval: Duration) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        settings.set_recording_interval(interval.as_secs() as u16);
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_recording_interval(interval.as_secs() as u16))
+            .await
     }
 
     /// Query recording threshold in percent (0-100%)
@@ -264,13 +296,10 @@ impl Device {
 
     /// Set recording threshold in percent (0-100%)
     pub async fn set_recording_event_threshold(&mut self, thd: u8) -> Result<()> {
-        let mut settings = self.query_settings().await?;
-        if thd <= 100 {
-            settings.set_recording_thd(thd);
-        } else {
+        if thd > 100 {
             panic!("Recording thd. must be <= 100");
         }
-        self.set_settings(settings).await
+        self.update_settings(|s| s.set_recording_thd(thd)).await
     }
 
     /// Get current (live) measurement
@@ -332,9 +361,29 @@ mod tests {
         assert!(device.ident().await.is_ok());
     }
 
+    /// QS answer from a Fluke 189, followed by the OK for the PS command.
+    fn qs_then_ok() -> Vec<char> {
+        let mut buf = b"0\rQS,".to_vec();
+        buf.extend_from_slice(&[
+            0x70, 0x17, 0x00, 0x00, 0x58, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xa3, 0x34,
+            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x01, 0xc0, 0x00,
+            0x00,
+        ]);
+        buf.extend_from_slice(b"0\r");
+        buf.into_iter().map(char::from).collect()
+    }
+
+    #[test]
+    fn test_duration_to_ticks() {
+        assert_eq!(duration_to_ticks(Duration::from_millis(0)), 0);
+        assert_eq!(duration_to_ticks(Duration::from_millis(49)), 0);
+        assert_eq!(duration_to_ticks(Duration::from_millis(50)), 1);
+        assert_eq!(duration_to_ticks(Duration::from_millis(1234)), 12);
+    }
+
     #[tokio::test]
     async fn test_set_backlight() {
-        let mut device = Device::new_faked(vec!['0', '\r']);
+        let mut device = Device::new_faked(qs_then_ok());
         assert!(device
             .set_backlight_off(Duration::from_secs(60 * 15))
             .await
