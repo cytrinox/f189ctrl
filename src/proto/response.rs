@@ -4,7 +4,6 @@ use chrono::{NaiveTime, Timelike};
 use std::{
     io::{self, Cursor},
     str,
-    time::Duration,
 };
 
 use super::command::{AcHertz, DbMode, DigitCount, TempUnit};
@@ -86,7 +85,10 @@ pub struct DeviceSettings {
     pub temp_unit: u16,
     // Backlight off, Seconds * 10 [range 00:00 - 99:59]
     pub bl_off: u16,
-    // Internal clock. Starts at 0 für 00:00:00. Inrements each day by (24*60*60*10).
+    /// Internal clock in 1/10 seconds. 0 is 00:00:00, and the counter does
+    /// not wrap at midnight: it keeps counting, so it also holds the number of
+    /// days since the clock was set. Use [`clock_to_naive_time`] to get the time
+    /// of day (`clock % CLOCK_TICKS_PER_DAY`).
     pub clock: u32,
     // Power off, minutes [range 00:00 - 23:59]
     pub po_off: u16,
@@ -238,11 +240,28 @@ impl DeviceSettings {
         clock_to_naive_time(self.clock)
     }
 
+    /// Set the clock to the given time of day, rounded to 1/10 second.
     pub fn set_clock(&mut self, time: NaiveTime) {
-        self.clock = time.num_seconds_from_midnight() * 10;
+        // nanosecond() is >= 1e9 during a leap second.
+        let nanos = time.nanosecond().min(999_999_999);
+        self.clock = time.num_seconds_from_midnight() * 10 + (nanos + 50_000_000) / 100_000_000;
     }
 
+    /// Encode the settings as the binary payload of the `PS` command.
+    ///
+    /// The device ends a command line at the first CR (0x0D), even inside this
+    /// binary payload. It then rejects the command or, worse, accepts it with
+    /// every byte after the CR replaced by 0xFF, which garbles the clock and
+    /// resets other settings. The clock is therefore moved to an equivalent
+    /// value without a CR byte (see [`wire_safe_clock`]). Any other field
+    /// containing a CR byte gives an `InvalidInput` error.
     pub fn as_bytes(&self) -> Result<Bytes, std::io::Error> {
+        let clock = wire_safe_clock(self.clock).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("No CR-free encoding found for clock value {}", self.clock),
+            )
+        })?;
         let mut cur = Cursor::new(Vec::new());
         cur.write_u16::<LittleEndian>(self.interval)?;
         cur.write_u16::<LittleEndian>(self.db_mode)?;
@@ -250,7 +269,7 @@ impl DeviceSettings {
         cur.write_i16::<LittleEndian>(self.temp_offset)?;
         cur.write_u16::<LittleEndian>(self.temp_unit)?;
         cur.write_u16::<LittleEndian>(self.bl_off)?;
-        cur.write_u32::<LittleEndian>(self.clock)?;
+        cur.write_u32::<LittleEndian>(clock)?;
         cur.write_u16::<LittleEndian>(self.po_off)?;
         cur.write_u16::<LittleEndian>(self.hz)?;
         cur.write_u16::<LittleEndian>(self.digits)?;
@@ -258,8 +277,67 @@ impl DeviceSettings {
         cur.write_u16::<LittleEndian>(self.rec_tolerance)?;
         cur.write_u8(self.unknown1)?;
         cur.write_u16::<LittleEndian>(self.unknown2)?;
-        Ok(cur.into_inner().into())
+        let buf = cur.into_inner();
+        if let Some(pos) = buf.iter().position(|b| *b == CR) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Setting '{}' cannot be sent: its encoded value contains the byte 0x0D (CR), \
+                     which the device treats as end of command",
+                    settings_field_name(pos)
+                ),
+            ));
+        }
+        Ok(buf.into())
     }
+}
+
+const CR: u8 = b'\r';
+
+/// Field name for a byte offset in the `PS`/`QS` settings payload.
+fn settings_field_name(offset: usize) -> &'static str {
+    match offset {
+        0..=1 => "recording interval",
+        2..=3 => "dB mode",
+        4..=5 => "dBm reference",
+        6..=7 => "temperature offset",
+        8..=9 => "temperature unit",
+        10..=11 => "backlight off",
+        12..=15 => "clock",
+        16..=17 => "auto power off",
+        18..=19 => "AC frequency",
+        20..=21 => "digit count",
+        22..=23 => "beeper",
+        24..=25 => "recording threshold",
+        _ => "unknown",
+    }
+}
+
+/// Clock ticks (1/10 s) per day.
+pub const CLOCK_TICKS_PER_DAY: u32 = 24 * 60 * 60 * 10;
+
+/// Find a clock value close to `clock` whose little-endian encoding contains
+/// no CR (0x0D) byte, so it can be sent with the `PS` command.
+///
+/// Whole days are added or subtracted first: the device counter runs past
+/// midnight, so this keeps the time of day exact and changes only bytes 1-3.
+/// A CR in byte 0 can only be fixed by moving the clock 1/10 s forward.
+pub fn wire_safe_clock(clock: u32) -> Option<u32> {
+    let has_cr = |c: u32| c.to_le_bytes().contains(&CR);
+    for nudge in [0i64, 1] {
+        for days in 0..16i64 {
+            for sign in [1i64, -1] {
+                let candidate =
+                    i64::from(clock) + nudge + sign * days * i64::from(CLOCK_TICKS_PER_DAY);
+                if let Ok(c) = u32::try_from(candidate) {
+                    if !has_cr(c) {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl TryFrom<&[u8]> for DeviceSettings {
@@ -307,9 +385,113 @@ impl TryFrom<&[u8]> for DeviceSettings {
     }
 }
 
+/// Time of day for a device clock value.
+///
+/// Uses integer math: the counter runs for days, and an `f32` loses the
+/// 1/10 s resolution after about 19 days (wrong seconds, several seconds off
+/// after a year).
 pub fn clock_to_naive_time(clock: u32) -> NaiveTime {
-    const DAY_DURATION: f32 = (24 * 60 * 60) as f32;
-    let internal_clock = clock as f32 / 10.0;
-    let since_midnight = Duration::from_secs_f32(internal_clock % DAY_DURATION);
-    NaiveTime::default() + since_midnight
+    let ticks = clock % CLOCK_TICKS_PER_DAY;
+    NaiveTime::from_num_seconds_from_midnight_opt(ticks / 10, (ticks % 10) * 100_000_000)
+        .expect("time of day is always below 24h")
+}
+
+/// Time between two device clock values. Works across midnight, because the
+/// counter does not wrap there. It is negative if the clock was set back
+/// between the two readings.
+pub fn clock_duration(begin: u32, end: u32) -> chrono::Duration {
+    chrono::Duration::milliseconds((i64::from(end) - i64::from(begin)) * 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tod(h: u32, m: u32, s: u32, tenths: u32) -> NaiveTime {
+        NaiveTime::from_hms_milli_opt(h, m, s, tenths * 100).expect("valid time")
+    }
+
+    #[test]
+    fn clock_decodes_exactly() {
+        // Values read from a Fluke 189 (V2.02).
+        assert_eq!(clock_to_naive_time(472227), tod(13, 7, 2, 7));
+        assert_eq!(clock_to_naive_time(469886), tod(13, 3, 8, 6));
+        // Counter passed midnight on day 1 -> 00:00:03.0
+        assert_eq!(clock_to_naive_time(1727999), tod(23, 59, 59, 9));
+        assert_eq!(clock_to_naive_time(1728030), tod(0, 0, 3, 0));
+        // The f32 version was off by >1 s here (one year after setting).
+        assert_eq!(
+            clock_to_naive_time(365 * CLOCK_TICKS_PER_DAY + 863999),
+            tod(23, 59, 59, 9)
+        );
+        assert_eq!(clock_to_naive_time(u32::MAX), {
+            let t = u32::MAX % CLOCK_TICKS_PER_DAY;
+            tod(t / 36000, t / 600 % 60, t / 10 % 60, t % 10)
+        });
+    }
+
+    #[test]
+    fn clock_duration_across_midnight() {
+        assert_eq!(
+            clock_duration(863900, 864100),
+            chrono::Duration::seconds(20)
+        );
+        assert_eq!(
+            clock_duration(469699, 470112),
+            chrono::Duration::milliseconds(41300)
+        );
+    }
+
+    #[test]
+    fn set_clock_keeps_tenths() {
+        let mut s = DeviceSettings::default();
+        s.set_clock(NaiveTime::from_hms_milli_opt(13, 7, 2, 740).expect("valid time"));
+        assert_eq!(s.clock, 472227);
+    }
+
+    #[test]
+    fn wire_safe_clock_has_no_cr_and_same_time() {
+        // Values that broke `PS` on the device.
+        assert_eq!(
+            wire_safe_clock(0x000D_2E9C),
+            Some(0x000D_2E9C + CLOCK_TICKS_PER_DAY)
+        );
+        assert_eq!(
+            wire_safe_clock(0x0007_0D10),
+            Some(0x0007_0D10 + CLOCK_TICKS_PER_DAY)
+        );
+        assert_eq!(wire_safe_clock(0x0007_200D), Some(0x0007_200E));
+        assert_eq!(wire_safe_clock(472227), Some(472227));
+        for clock in (0..3 * CLOCK_TICKS_PER_DAY).chain(u32::MAX - CLOCK_TICKS_PER_DAY..=u32::MAX) {
+            let safe = wire_safe_clock(clock).expect("CR-free clock");
+            assert!(!safe.to_le_bytes().contains(&CR));
+            let shift =
+                (i64::from(safe) - i64::from(clock)).rem_euclid(i64::from(CLOCK_TICKS_PER_DAY));
+            assert!(shift <= 1, "clock {clock} moved by {shift} ticks");
+        }
+    }
+
+    #[test]
+    fn settings_roundtrip_and_cr_check() {
+        // QS payload read from a Fluke 189.
+        let raw = b"QS,\x70\x17\x00\x00\x58\x02\x00\x00\x01\x00\x00\x00\xa3\x34\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x2c\x01\xc0\x00\x00";
+        let mut s = DeviceSettings::try_from(&raw[..]).expect("valid QS");
+        assert_eq!(s.clock, 472227);
+        assert_eq!(s.as_bytes().expect("encodable").as_ref(), &raw[3..]);
+
+        // 23:59:50 contains 0x0D in byte 2 and is sent as the same time on day 1.
+        s.clock = 863900;
+        let bytes = s.as_bytes().expect("encodable");
+        assert!(!bytes.contains(&CR));
+        assert_eq!(
+            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            863900 + CLOCK_TICKS_PER_DAY
+        );
+
+        // Auto power off of 13 minutes cannot be sent.
+        s.set_autopower_off(13);
+        let err = s.as_bytes().expect_err("CR in payload");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("auto power off"), "{err}");
+    }
 }

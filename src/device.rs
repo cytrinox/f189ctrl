@@ -113,11 +113,14 @@ impl Device {
         Ok(settings.clock())
     }
 
-    /// Set device clock
+    /// Set device clock (only the time of day is used, with 1/10 s resolution)
     pub async fn set_clock(&mut self, clock: DateTime<Local>) -> Result<()> {
-        let naive = clock.naive_local().time();
+        let started = std::time::Instant::now();
         let mut settings = self.query_settings().await?;
-        settings.set_clock(naive);
+        // Account for the time spent reading the current settings.
+        let elapsed = chrono::Duration::from_std(started.elapsed())
+            .unwrap_or_else(|_| chrono::Duration::zero());
+        settings.set_clock((clock + elapsed).naive_local().time());
         self.set_settings(settings).await
     }
 

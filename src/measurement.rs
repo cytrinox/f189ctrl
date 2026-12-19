@@ -6,7 +6,10 @@ use std::convert::TryFrom;
 use std::fmt::{self, Display};
 
 use crate::{
-    proto::{conv::unit_prefix, response::clock_to_naive_time},
+    proto::{
+        conv::unit_prefix,
+        response::{clock_duration, clock_to_naive_time},
+    },
     rawmea::{RawInfo, RawMeasurement, RawRecording, RawRecordingSession},
 };
 
@@ -841,7 +844,7 @@ impl TryFrom<(RawRecording, &RawInfo)> for Recording {
         //eprintln!("{:?}", value);
         let clock_begin = clock_to_naive_time(value.clock_begin);
         let clock_end = clock_to_naive_time(value.clock_end);
-        let duration = clock_end - clock_begin;
+        let duration = clock_duration(value.clock_begin, value.clock_end);
         let reading_min = Reading::new(value.min_value, value.pri_scale, value.pri_si, pri_unit)?;
         let reading_max = Reading::new(value.max_value, value.pri_scale, value.pri_si, pri_unit)?;
         let samples = value.sum_count;

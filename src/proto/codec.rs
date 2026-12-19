@@ -204,8 +204,10 @@ impl Encoder<Command> for ProtocolCodec {
         match &item {
             Command::Id => write_fmt_guarded(dst, format_args!("ID"))?,
             Command::SetSettings(settings) => {
+                // Encode first, so a failure leaves nothing in the buffer.
+                let payload = settings.as_bytes()?;
                 write_fmt_guarded(dst, format_args!("PS "))?;
-                dst.extend_from_slice(settings.as_bytes()?.as_ref());
+                dst.extend_from_slice(payload.as_ref());
             }
             Command::GetMeasurementBinary => write_fmt_guarded(dst, format_args!("QD 0"))?,
             Command::QuerySavedMeasurements => write_fmt_guarded(dst, format_args!("QD 4"))?,
